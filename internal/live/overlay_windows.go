@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,11 +80,11 @@ func findPlayer(pid uint32, title string) uintptr {
 	return 0
 }
 
-func attachASS(hwnd uintptr, filename string) bool {
+func attachASS(hwnd uintptr, filename string) error {
 	// Give PotPlayer the native file drop once; it watches the subtitle itself thereafter.
 	u, err := syscall.UTF16FromString(filename)
 	if err != nil {
-		return false
+		return err
 	}
 	b := make([]byte, 20+2*(len(u)+1))
 	binary.LittleEndian.PutUint32(b, 20)
@@ -90,22 +92,23 @@ func attachASS(hwnd uintptr, filename string) bool {
 	for i, ch := range u {
 		binary.LittleEndian.PutUint16(b[20+2*i:], ch)
 	}
-	h, _, _ := globalAlloc.Call(0x42, uintptr(len(b))) // GMEM_MOVEABLE | GMEM_ZEROINIT
+	h, _, err := globalAlloc.Call(0x42, uintptr(len(b))) // GMEM_MOVEABLE | GMEM_ZEROINIT
 	if h == 0 {
-		return false
+		return fmt.Errorf("GlobalAlloc: %w", err)
 	}
-	p, _, _ := globalLock.Call(h)
+	p, _, err := globalLock.Call(h)
 	if p == 0 {
 		globalFree.Call(h)
-		return false
+		return fmt.Errorf("GlobalLock: %w", err)
 	}
 	moveMemory.Call(p, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)))
 	globalUnlock.Call(h)
-	ok, _, _ := postMessage.Call(hwnd, 0x0233, h, 0) // WM_DROPFILES; the receiver frees the handle
+	ok, _, err := postMessage.Call(hwnd, 0x0233, h, 0) // WM_DROPFILES; the receiver frees the handle
 	if ok == 0 {
 		globalFree.Call(h)
+		return fmt.Errorf("PostMessage(WM_DROPFILES): %w", err)
 	}
-	return ok != 0
+	return nil
 }
 
 func updateASS(path string, b []byte, size int) error {
@@ -126,15 +129,27 @@ func updateASS(path string, b []byte, size int) error {
 }
 
 func Run(pid uint32, title string, room int, style ass.Style) {
-	if hwnd := findPlayer(pid, title); hwnd != 0 {
-		overlay(hwnd, pid, title, room, style)
+	dir, err := os.MkdirTemp("", "pot-bili-danmaku-")
+	if err != nil {
+		return
 	}
+	file := filepath.Join(dir, "Bilibili 直播弹幕.ass")
+	log := sessionLog{dir: dir, room: room}
+	defer log.finish(file)
+
+	hwnd := findPlayer(pid, title)
+	if hwnd == 0 {
+		log.record(fmt.Sprintf("find PotPlayer window: timed out waiting for playback (pid=%d)", pid))
+		return
+	}
+	overlay(hwnd, pid, title, room, style, file, &log)
 }
 
-func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style) {
+func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, file string, log *sessionLog) {
 	prop, _ := syscall.UTF16PtrFromString("PotPlayer.BilibiliLiveDanmaku.Session")
 	generation := uintptr(os.Getpid())
-	if ok, _, _ := setProp.Call(hwnd, uintptr(unsafe.Pointer(prop)), generation); ok == 0 {
+	if ok, _, err := setProp.Call(hwnd, uintptr(unsafe.Pointer(prop)), generation); ok == 0 {
+		log.record(fmt.Sprintf("register PotPlayer window: %v", err))
 		return
 	}
 	defer func() {
@@ -142,12 +157,6 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style) 
 			removeProp.Call(hwnd, uintptr(unsafe.Pointer(prop)))
 		}
 	}()
-	dir, err := os.MkdirTemp("", "pot-bili-danmaku-")
-	if err != nil {
-		return
-	}
-	defer os.RemoveAll(dir)
-	file := filepath.Join(dir, "Bilibili 直播弹幕.ass")
 	header := style.Header("Live")
 	step := style.FontSize + 8
 	lanes := make([]int64, max(1, int(ass.Height*style.Area)/step))
@@ -156,11 +165,11 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style) 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	messages := make(chan string, 128)
-	go subscribe(ctx, room, messages)
+	go subscribe(ctx, room, messages, log.record)
 	ticker := time.NewTicker(650 * time.Millisecond)
 	defer ticker.Stop()
 	lastGood := time.Now()
-	var attached bool
+	var attached, positionError, attachError bool
 	var size int
 	var lastPos int64
 	for range ticker.C {
@@ -169,8 +178,12 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style) 
 			return
 		}
 		state := playerMessage(hwnd, 0x5006)
-		if !isRoom(hwnd, pid, title) || state < 1 {
+		sameRoom := isRoom(hwnd, pid, title)
+		if !sameRoom || state < 1 {
 			if time.Since(lastGood) > 4*time.Second {
+				if sameRoom && state < 0 {
+					log.record("read PotPlayer playback state: player stopped responding")
+				}
 				return
 			}
 			continue
@@ -178,8 +191,13 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style) 
 		lastGood = time.Now()
 		now := playerMessage(hwnd, 0x5004)
 		if now < 0 {
+			if !positionError {
+				log.record("read PotPlayer playback position: player did not return a position")
+			}
+			positionError = true
 			continue
 		}
+		positionError = false
 		if now+1800 < lastPos {
 			// Playback was reopened or went back to the live edge; discard old cue times.
 			clear(lanes)
@@ -224,11 +242,21 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style) 
 		cues = append(cues[:0], cues[first:]...)
 		data := ass.Render(header, "Live", cues)
 		if err := updateASS(file, data, size); err != nil {
+			var pathErr *os.PathError
+			if errors.As(err, &pathErr) {
+				err = pathErr.Err
+			}
+			log.record(fmt.Sprintf("write ASS file: %v", err))
 			return
 		}
 		size = max(size, len(data))
 		if !attached {
-			attached = attachASS(hwnd, file)
+			err := attachASS(hwnd, file)
+			attached = err == nil
+			if err != nil && !attachError {
+				log.record(fmt.Sprintf("attach ASS to PotPlayer: %v", err))
+			}
+			attachError = !attached
 		}
 	}
 }

@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gorilla/websocket"
 
 	"potplayer-live-danmaku/internal/ass"
 )
@@ -60,5 +64,54 @@ func TestASSUpdate(t *testing.T) {
 	read, err := os.ReadFile(file)
 	if err != nil || strings.TrimSpace(string(read)) != "header" {
 		t.Fatalf("stale cue: %q, %v", read, err)
+	}
+}
+
+func TestSessionErrorLog(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		dir := t.TempDir()
+		log := sessionLog{dir: dir, room: 42}
+		assPath := filepath.Join(dir, "live.ass")
+		if err := os.WriteFile(assPath, []byte("temporary subtitle"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if failed {
+			for range 80 {
+				log.record(strings.Repeat("x", 1024))
+			}
+			log.record("write ASS file: access denied")
+		}
+		log.finish(assPath)
+		log.record("late network error after session ended")
+		if _, err := os.Stat(assPath); !os.IsNotExist(err) {
+			t.Fatalf("temporary ASS was not removed: %v", err)
+		}
+		if !failed {
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Fatalf("clean session directory was not removed: %v", err)
+			}
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, errorLogName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(data) > maxErrorLogSize || !strings.Contains(string(data), "room=42 write ASS file: access denied") || strings.Contains(string(data), "late network error") {
+			t.Fatalf("unexpected retained log (%d bytes)", len(data))
+		}
+	}
+}
+
+func TestConnectionErrorsExcludeRequestAndResponseData(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&url.Error{Op: "Get", URL: "https://example.invalid/?token=private", Err: errors.New("private response")}, "network I/O error"},
+		{&websocket.CloseError{Code: 1008, Text: "private close text"}, "WebSocket closed (code 1008)"},
+	} {
+		if got := connectionError(tc.err).Error(); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
 	}
 }

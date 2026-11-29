@@ -33,7 +33,7 @@ var client = &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Re
 func getJSON(ctx context.Context, endpoint, guest string, data any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return err
+		return errors.New("invalid HTTP request")
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Referer", origin+"/")
@@ -42,13 +42,35 @@ func getJSON(ctx context.Context, endpoint, guest string, data any) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return connectionError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(data)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(data); err != nil {
+		return errors.New("invalid JSON response")
+	}
+	return nil
+}
+
+// Network errors can contain a signed URL or server-supplied text.
+func connectionError(err error) error {
+	var closed *websocket.CloseError
+	var dns *net.DNSError
+	var network net.Error
+	switch {
+	case errors.As(err, &closed):
+		return fmt.Errorf("WebSocket closed (code %d)", closed.Code)
+	case errors.As(err, &network) && network.Timeout():
+		return errors.New("connection timed out")
+	case errors.As(err, &dns):
+		return errors.New("DNS lookup failed")
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return errors.New("unexpected end of connection")
+	default:
+		return errors.New("network I/O error")
+	}
 }
 
 func signedQuery(imgURL, subURL string, room int, now time.Time) (string, error) {
@@ -66,9 +88,12 @@ func signedQuery(imgURL, subURL string, room int, now time.Time) (string, error)
 	return fmt.Sprintf("%s&w_rid=%x", q, md5.Sum([]byte(q+string(mix[:])))), nil
 }
 
-func subscribe(ctx context.Context, room int, out chan<- string) {
+func subscribe(ctx context.Context, room int, out chan<- string, report func(string)) {
 	for ctx.Err() == nil {
-		_ = subscribeOnce(ctx, room, out)
+		err := subscribeOnce(ctx, room, out)
+		if err != nil && ctx.Err() == nil {
+			report(err.Error())
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -87,7 +112,7 @@ func subscribeOnce(ctx context.Context, room int, out chan<- string) error {
 		} `json:"data"`
 	}
 	if err := getJSON(ctx, "https://api.bilibili.com/x/web-interface/nav", "", &nav); err != nil {
-		return err
+		return fmt.Errorf("WBI key lookup: %w", err)
 	}
 	q, err := signedQuery(nav.Data.WBI.Img, nav.Data.WBI.Sub, room, time.Now())
 	if err != nil {
@@ -99,7 +124,7 @@ func subscribeOnce(ctx context.Context, room int, out chan<- string) error {
 		} `json:"data"`
 	}
 	if err = getJSON(ctx, "https://api.bilibili.com/x/frontend/finger/spi", "", &finger); err != nil {
-		return err
+		return fmt.Errorf("guest identity lookup: %w", err)
 	}
 	guest := finger.Data.Guest
 	if guest == "" {
@@ -116,16 +141,20 @@ func subscribeOnce(ctx context.Context, room int, out chan<- string) error {
 		} `json:"data"`
 	}
 	if err = getJSON(ctx, "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?"+q, guest, &info); err != nil {
-		return err
+		return fmt.Errorf("chat server lookup: %w", err)
 	}
-	if info.Code != 0 || info.Data.Token == "" {
-		return fmt.Errorf("chat discovery rejected (%d)", info.Code)
+	if info.Code != 0 {
+		return fmt.Errorf("chat discovery rejected (code %d)", info.Code)
+	}
+	if info.Data.Token == "" {
+		return errors.New("missing chat subscription token")
 	}
 	intro, err := json.Marshal(map[string]any{"uid": 0, "roomid": room, "protover": 3, "buvid": guest, "platform": "web", "type": 2, "key": info.Data.Token})
 	if err != nil {
-		return err
+		return errors.New("could not encode chat subscription")
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: 4 * time.Second}
+	lastErr := errors.New("no usable chat server returned")
 	for _, host := range info.Data.Hosts {
 		if !strings.HasSuffix(host.Name, ".chat.bilibili.com") || host.Port < 1 || host.Port > 65535 {
 			continue
@@ -135,14 +164,16 @@ func subscribeOnce(ctx context.Context, room int, out chan<- string) error {
 		if err == nil {
 			return readChat(ctx, conn, intro, out)
 		}
+		lastErr = connectionError(err)
 		if resp != nil {
+			lastErr = fmt.Errorf("handshake returned HTTP %d", resp.StatusCode)
 			resp.Body.Close()
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 	}
-	return errors.New("no chat host connected")
+	return fmt.Errorf("WebSocket connect: %w", lastErr)
 }
 
 func packet(op uint32, body []byte) []byte {
@@ -168,13 +199,15 @@ func readChat(ctx context.Context, conn *websocket.Conn, intro []byte, out chan<
 		return conn.WriteMessage(websocket.BinaryMessage, packet(op, b))
 	}
 	if err := write(7, intro); err != nil {
-		return err
+		return fmt.Errorf("send chat subscription: %w", connectionError(err))
 	}
+	heartbeatFailure := make(chan error, 1)
 	go func() {
 		t := time.NewTicker(25 * time.Second)
 		defer t.Stop()
 		for {
-			if write(2, []byte("[object Object]")) != nil {
+			if err := write(2, []byte("[object Object]")); err != nil {
+				heartbeatFailure <- connectionError(err)
 				conn.Close()
 				return
 			}
@@ -194,18 +227,32 @@ func readChat(ctx context.Context, conn *websocket.Conn, intro []byte, out chan<
 		_ = conn.SetReadDeadline(time.Now().Add(deadline))
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
-			return err
+			select {
+			case err := <-heartbeatFailure:
+				return fmt.Errorf("send WebSocket heartbeat: %w", err)
+			default:
+			}
+			if !authenticated {
+				return fmt.Errorf("wait for chat subscription acknowledgement: %w", connectionError(err))
+			}
+			return fmt.Errorf("read WebSocket frame: %w", connectionError(err))
 		}
 		if kind != websocket.BinaryMessage {
 			continue
 		}
+		var subscriptionError error
 		if err = unpack(data, func(op uint32, body []byte) error {
 			if op == 8 {
 				var reply struct {
 					Code *int `json:"code"`
 				}
-				if json.Unmarshal(body, &reply) != nil || reply.Code == nil || *reply.Code != 0 {
-					return errors.New("chat subscription rejected")
+				if json.Unmarshal(body, &reply) != nil || reply.Code == nil {
+					subscriptionError = errors.New("invalid chat subscription acknowledgement")
+					return subscriptionError
+				}
+				if *reply.Code != 0 {
+					subscriptionError = fmt.Errorf("chat subscription rejected (code %d)", *reply.Code)
+					return subscriptionError
 				}
 				authenticated = true
 			}
@@ -219,7 +266,10 @@ func readChat(ctx context.Context, conn *websocket.Conn, intro []byte, out chan<
 			}
 			return nil
 		}); err != nil {
-			return err
+			if subscriptionError != nil {
+				return subscriptionError
+			}
+			return errors.New("invalid WebSocket frame")
 		}
 	}
 }
