@@ -61,12 +61,16 @@ func isRoom(hwnd uintptr, pid uint32, title string) bool {
 	return strings.TrimSuffix(windowString(getWindowText, hwnd), " - PotPlayer") == title
 }
 
-func findPlayer(pid uint32, title string) uintptr {
+func findPlayer(pid uint32, title string) (uintptr, liveClock) {
 	var target uintptr
+	var clock liveClock
 	walk := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
-		if isRoom(hwnd, pid, title) && windowString(getClassName, hwnd) == "PotPlayer64" && playerMessage(hwnd, 0x5006) == 2 && playerMessage(hwnd, 0x5004) >= 500 {
-			target = hwnd
-			return 0
+		if isRoom(hwnd, pid, title) && windowString(getClassName, hwnd) == "PotPlayer64" && playerMessage(hwnd, 0x5006) == 2 {
+			if pos := playerMessage(hwnd, 0x5004); pos >= 500 {
+				target = hwnd
+				clock = liveClock{at: time.Now(), elapsed: time.Duration(pos) * time.Millisecond, playing: true}
+				return 0
+			}
 		}
 		return 1
 	})
@@ -74,11 +78,11 @@ func findPlayer(pid uint32, title string) uintptr {
 	for i := 0; i < 90; i++ {
 		enumWindows.Call(walk, 0)
 		if target != 0 {
-			return target
+			return target, clock
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	return 0
+	return 0, clock
 }
 
 func attachASS(hwnd uintptr, filename string) error {
@@ -161,15 +165,15 @@ func Run(pid uint32, title string, room int, style ass.Style) {
 	log := sessionLog{dir: dir, room: room}
 	defer log.finish(file)
 
-	hwnd := findPlayer(pid, title)
+	hwnd, clock := findPlayer(pid, title)
 	if hwnd == 0 {
 		log.record(fmt.Sprintf("find PotPlayer window: timed out waiting for playback (pid=%d)", pid))
 		return
 	}
-	overlay(hwnd, pid, title, room, style, file, &log)
+	overlay(hwnd, pid, title, room, style, file, &log, clock)
 }
 
-func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, file string, log *sessionLog) {
+func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, file string, log *sessionLog, clock liveClock) {
 	prop, _ := syscall.UTF16PtrFromString("PotPlayer.BilibiliLiveDanmaku.Session")
 	generation := uintptr(os.Getpid())
 	if ok, _, err := setProp.Call(hwnd, uintptr(unsafe.Pointer(prop)), generation); ok == 0 {
@@ -193,9 +197,8 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 	ticker := time.NewTicker(650 * time.Millisecond)
 	defer ticker.Stop()
 	lastGood := time.Now()
-	var attached, positionError, attachError bool
+	var attached, attachError bool
 	var size int
-	var lastPos int64
 	var stall laneStall
 	for range ticker.C {
 		cur, _, _ := getProp.Call(hwnd, uintptr(unsafe.Pointer(prop)))
@@ -204,6 +207,8 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 		}
 		state := playerMessage(hwnd, 0x5006)
 		sameRoom := isRoom(hwnd, pid, title)
+		at := time.Now()
+		now := clock.sample(at, sameRoom && state == 2)
 		if !sameRoom || state != 2 {
 			stall = laneStall{}
 		}
@@ -216,24 +221,7 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 			}
 			continue
 		}
-		lastGood = time.Now()
-		now := playerMessage(hwnd, 0x5004)
-		if now < 0 {
-			if !positionError {
-				log.record("read PotPlayer playback position: player did not return a position")
-			}
-			positionError = true
-			continue
-		}
-		positionError = false
-		if now+1800 < lastPos {
-			// Playback was reopened or went back to the live edge; discard old cue times.
-			clear(lanes)
-			cues = cues[:0]
-			attached = false
-			stall = laneStall{}
-		}
-		lastPos = now
+		lastGood = at
 		start := now + 1000 // allow the subtitle watcher to reload before the cue begins
 		changed := false
 		dropped := 0
@@ -264,7 +252,7 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 		}
 		if !changed && (attached || len(cues) == 0) {
 			if dropped > 0 {
-				stall.recordBlocked(time.Now(), dropped, now, slices.Min(lanes), stay, log.record)
+				stall.recordBlocked(at, dropped, now, slices.Min(lanes), stay, log.record)
 			}
 			continue
 		}

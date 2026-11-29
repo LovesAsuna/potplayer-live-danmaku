@@ -21,11 +21,11 @@ go build -trimpath -ldflags "-H windowsgui" -o BilibiliLiveDanmaku.exe .
 
 直播辅助程序出错时，在 `%TEMP%\pot-bili-danmaku-*\errors.log` 记录时间、房间号和失败环节。退出房间后会清理 ASS 文件，错误日志会保留。每个日志最多 64 KiB，写满后从头记录。日志不含 Cookie、订阅令牌、请求 URL 或弹幕正文。
 
-出现问题时，可以保持当前播放，在资源管理器打开 `%TEMP%`，按修改时间查找最近的 `pot-bili-danmaku-*` 目录。没有新弹幕时不会记错。如果收到新弹幕却因轨道长期占满而丢弃，日志会出现 `ASS stalled`，记录播放器时间和最早可用的轨道时间。如果 ASS 持续更新但画面没有弹幕，请检查 PotPlayer 的字幕显示和自动重载设置。
+出现问题时，可以保持当前播放，在资源管理器打开 `%TEMP%`，按修改时间查找最近的 `pot-bili-danmaku-*` 目录。没有新弹幕时不会记错。如果收到新弹幕却因轨道长期占满而丢弃，日志会出现 `ASS stalled`，记录弹幕时钟和最早可用的轨道时间。如果 ASS 持续更新但画面没有弹幕，请检查 PotPlayer 的字幕显示和自动重载设置。
 
 ## 实现和限制
 
-- `internal/live` 订阅实时消息，按播放器当前时间更新本地 ASS 文件，退出房间后清理。
+- `internal/live` 订阅实时消息，按累计播放时间更新本地 ASS 文件，暂停时不计时，不跟随滚动缓存的相对位置回跳。退出房间后清理 ASS 文件。
 - `internal/video` 按分 P 的 `cid` 获取弹幕，并从 B 站提供的 JSON 转换对白字幕。点播结果经短时运行的 `127.0.0.1` 接口交给 PotPlayer，不修改音视频流。
 - `internal/ass` 复用 ASS 样式、文本转义和渲染逻辑。
 
