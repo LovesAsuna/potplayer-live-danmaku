@@ -21,7 +21,7 @@ go build -trimpath -ldflags "-H windowsgui" -o BilibiliLiveDanmaku.exe .
 
 直播辅助程序出错时，在 `%TEMP%\pot-bili-danmaku-*\errors.log` 记录时间、房间号和失败环节。退出房间后会清理 ASS 文件，错误日志会保留。每个日志最多 64 KiB，写满后从头记录。日志不含 Cookie、订阅令牌、请求 URL 或弹幕正文。
 
-出现问题时，可以保持当前播放，在资源管理器打开 `%TEMP%`，按修改时间查找最近的 `pot-bili-danmaku-*` 目录。没有新弹幕时不会记错。如果 ASS 持续更新但画面没有弹幕，请检查 PotPlayer 的字幕显示和自动重载设置。
+出现问题时，可以保持当前播放，在资源管理器打开 `%TEMP%`，按修改时间查找最近的 `pot-bili-danmaku-*` 目录。没有新弹幕时不会记错。如果收到新弹幕却因轨道长期占满而丢弃，日志会出现 `ASS stalled`，记录播放器时间和最早可用的轨道时间。如果 ASS 持续更新但画面没有弹幕，请检查 PotPlayer 的字幕显示和自动重载设置。
 
 ## 实现和限制
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -128,6 +129,29 @@ func updateASS(path string, b []byte, size int) error {
 	return closeErr
 }
 
+type laneStall struct {
+	since    time.Time
+	firstPos int64
+	dropped  int
+	reported bool
+}
+
+func (s *laneStall) recordBlocked(at time.Time, dropped int, pos, firstFree, stay int64, report func(string)) {
+	if dropped == 0 || s.reported {
+		return
+	}
+	if s.since.IsZero() {
+		s.since, s.firstPos = at, pos
+	}
+	s.dropped += dropped
+	elapsed := at.Sub(s.since)
+	if elapsed < 2*time.Duration(stay)*time.Millisecond {
+		return // Ordinary bursts can fill every lane for one cue's duration.
+	}
+	s.reported = true
+	report(fmt.Sprintf("ASS stalled: all lanes occupied; dropped=%d blocked_for=%s position_ms=%d first_blocked_position_ms=%d first_lane_free_ms=%d", s.dropped, elapsed.Round(time.Second), pos, s.firstPos, firstFree))
+}
+
 func Run(pid uint32, title string, room int, style ass.Style) {
 	dir, err := os.MkdirTemp("", "pot-bili-danmaku-")
 	if err != nil {
@@ -172,6 +196,7 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 	var attached, positionError, attachError bool
 	var size int
 	var lastPos int64
+	var stall laneStall
 	for range ticker.C {
 		cur, _, _ := getProp.Call(hwnd, uintptr(unsafe.Pointer(prop)))
 		if cur != generation {
@@ -179,6 +204,9 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 		}
 		state := playerMessage(hwnd, 0x5006)
 		sameRoom := isRoom(hwnd, pid, title)
+		if !sameRoom || state != 2 {
+			stall = laneStall{}
+		}
 		if !sameRoom || state < 1 {
 			if time.Since(lastGood) > 4*time.Second {
 				if sameRoom && state < 0 {
@@ -203,10 +231,12 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 			clear(lanes)
 			cues = cues[:0]
 			attached = false
+			stall = laneStall{}
 		}
 		lastPos = now
 		start := now + 1000 // allow the subtitle watcher to reload before the cue begins
 		changed := false
+		dropped := 0
 	batch:
 		for i := 0; i < cap(messages); i++ {
 			select {
@@ -225,13 +255,17 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 					lanes[lane] = start + stay
 					cues = append(cues, ass.Cue{Start: start, End: start + stay, Text: text, Color: 0xffffff, Y: 6 + lane*step, Width: utf8.RuneCountInString(text) * (style.FontSize + 4)})
 					changed = true
-					break
+					continue batch
 				}
+				dropped++
 			default:
 				break batch
 			}
 		}
 		if !changed && (attached || len(cues) == 0) {
+			if dropped > 0 {
+				stall.recordBlocked(time.Now(), dropped, now, slices.Min(lanes), stay, log.record)
+			}
 			continue
 		}
 		// Keep only this live moment; do not accumulate chat history in the temporary file.
@@ -250,6 +284,7 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 			return
 		}
 		size = max(size, len(data))
+		stall = laneStall{}
 		if !attached {
 			err := attachASS(hwnd, file)
 			attached = err == nil

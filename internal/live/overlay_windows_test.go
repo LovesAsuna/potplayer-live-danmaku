@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -99,6 +100,24 @@ func TestSessionErrorLog(t *testing.T) {
 		if len(data) > maxErrorLogSize || !strings.Contains(string(data), "room=42 write ASS file: access denied") || strings.Contains(string(data), "late network error") {
 			t.Fatalf("unexpected retained log (%d bytes)", len(data))
 		}
+	}
+}
+
+func TestLaneStallReportsBlockedMessagesOnce(t *testing.T) {
+	firstDrop := time.Unix(100, 0)
+	var stall laneStall
+	var reports []string
+	report := func(message string) { reports = append(reports, message) }
+	stall.recordBlocked(firstDrop, 2, 4000, 20000, 15000, report)
+	stall.recordBlocked(firstDrop.Add(15*time.Second), 1, 4300, 20000, 15000, report)
+	stall.recordBlocked(firstDrop.Add(30*time.Second), 0, 4500, 20000, 15000, report)
+	if len(reports) != 0 {
+		t.Fatal("ordinary congestion or a quiet room reported as stalled")
+	}
+	stall.recordBlocked(firstDrop.Add(31*time.Second), 3, 4300, 20000, 15000, report)
+	stall.recordBlocked(firstDrop.Add(32*time.Second), 1, 4300, 20000, 15000, report)
+	if len(reports) != 1 || !strings.Contains(reports[0], "dropped=6 blocked_for=31s position_ms=4300 first_blocked_position_ms=4000 first_lane_free_ms=20000") {
+		t.Fatalf("unexpected lane stall reports: %v", reports)
 	}
 }
 
