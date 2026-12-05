@@ -94,9 +94,5 @@ func canShare(previous, next ass.Cue, stay int64) bool {
 	if previous.Still || next.Still || previous.Reverse != next.Reverse {
 		return false
 	}
-	// Check the gap when the next cue enters and again as the previous cue leaves.
-	const margin = 12
-	elapsed := next.Start - previous.Start
-	return elapsed*int64(ass.Width+previous.Width) >= stay*int64(previous.Width+margin) &&
-		elapsed*int64(ass.Width+next.Width) >= stay*int64(next.Width+margin)
+	return next.Start-previous.Start >= ass.ScrollGap(previous.Width, next.Width, stay)
 }

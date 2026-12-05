@@ -64,6 +64,17 @@ type Cue struct {
 	Color      uint32 // ASS BGR, white uses the style default
 }
 
+// ScrollGap returns the minimum start-time separation for two scrolling cues
+// moving in the same direction with the same duration, using their layout widths.
+func ScrollGap(previousWidth, nextWidth int, duration int64) int64 {
+	const margin = 12
+	// The gap varies linearly until the first cue leaves. At entry the
+	// previous width controls spacing; at exit the next width controls it.
+	width := int64(max(previousWidth, nextWidth))
+	distance := Width + width
+	return (duration*(width+margin) + distance - 1) / distance
+}
+
 func Text(s string, limit int) string {
 	// Prevent incoming text from becoming ASS markup or another event line.
 	out := make([]rune, 0, min(len(s), limit))

@@ -76,6 +76,9 @@ func TestSessionErrorLog(t *testing.T) {
 		if err := os.WriteFile(assPath, []byte("temporary subtitle"), 0600); err != nil {
 			t.Fatal(err)
 		}
+		for i := 0; i < 80; i++ {
+			log.info(time.Unix(int64(i), 0).UTC(), strings.Repeat("i", 1024))
+		}
 		if failed {
 			for range 80 {
 				log.record(strings.Repeat("x", 1024))
@@ -84,8 +87,11 @@ func TestSessionErrorLog(t *testing.T) {
 		}
 		log.finish(assPath)
 		log.record("late network error after session ended")
-		if _, err := os.Stat(assPath); !os.IsNotExist(err) {
-			t.Fatalf("temporary ASS was not removed: %v", err)
+		log.info(time.Now(), "late diagnostic sample")
+		for _, path := range []string{assPath, filepath.Join(dir, infoLogName), filepath.Join(dir, oldInfoLogName)} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("temporary file %s was not removed: %v", path, err)
+			}
 		}
 		if !failed {
 			if _, err := os.Stat(dir); !os.IsNotExist(err) {
@@ -99,6 +105,26 @@ func TestSessionErrorLog(t *testing.T) {
 		}
 		if len(data) > maxErrorLogSize || !strings.Contains(string(data), "room=42 write ASS file: access denied") || strings.Contains(string(data), "late network error") {
 			t.Fatalf("unexpected retained log (%d bytes)", len(data))
+		}
+	}
+}
+
+func TestSessionInfoLogRotates(t *testing.T) {
+	dir := t.TempDir()
+	log := sessionLog{dir: dir, room: 42}
+	stamp := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	for _, chunk := range []struct{ fill, marker string }{
+		{"a", "oldest"}, {"b", "previous"}, {"c", "latest"},
+	} {
+		log.info(stamp, chunk.marker+" "+strings.Repeat(chunk.fill, maxInfoLogSize/2))
+	}
+	for name, want := range map[string]string{infoLogName: "latest", oldInfoLogName: "previous"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(data) > maxInfoLogSize || !strings.HasPrefix(string(data), "2026-12-06T00:00:00Z room=42 "+want+" ") {
+			t.Fatalf("%s has wrong generation or exceeds its size limit (%d bytes)", name, len(data))
 		}
 	}
 }

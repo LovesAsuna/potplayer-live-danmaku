@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -187,13 +186,18 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 	}()
 	header := style.Header("Live")
 	step := style.FontSize + 8
-	lanes := make([]int64, max(1, int(ass.Height*style.Area)/step))
-	stay := style.Stay
+	lanes := make([]ass.Cue, max(1, int(ass.Height*style.Area)/step))
+	// ASS event timestamps resolve to centiseconds. Schedule on that grid
+	// so the rendered movement lasts exactly as long as the spacing assumes.
+	stay := style.Stay / 10 * 10
 	cues := make([]ass.Cue, 0, len(lanes))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	messages := make(chan string, 128)
 	go subscribe(ctx, room, messages, log.record)
+	infoSamples := make(chan liveInfo, 1)
+	go sampleLiveInfo(ctx, hwnd, infoSamples, log)
+	var info liveInfo
 	ticker := time.NewTicker(650 * time.Millisecond)
 	defer ticker.Stop()
 	lastGood := time.Now()
@@ -209,6 +213,15 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 		sameRoom := isRoom(hwnd, pid, title)
 		at := time.Now()
 		now := clock.sample(at, sameRoom && state == 2)
+		if sameRoom && (state != info.state || at.Sub(info.at) >= infoInterval) {
+			snapshot := info
+			snapshot.at, snapshot.state, snapshot.clockMS = at, state, now
+			select {
+			case infoSamples <- snapshot:
+				info.at, info.state = at, state
+			default: // Diagnostics must not block subtitle generation.
+			}
+		}
 		if !sameRoom || state != 2 {
 			stall = laneStall{}
 		}
@@ -222,13 +235,15 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 			continue
 		}
 		lastGood = at
-		start := now + 1000 // allow the subtitle watcher to reload before the cue begins
+		start := (now + 1009) / 10 * 10 // allow the subtitle watcher at least 1s to reload
 		changed := false
 		dropped := 0
+		firstFree := start + stay
 	batch:
 		for i := 0; i < cap(messages); i++ {
 			select {
 			case text := <-messages:
+				info.received++
 				if state != 2 {
 					continue
 				}
@@ -236,23 +251,22 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 				if text == "" {
 					continue
 				}
-				for lane, until := range lanes {
-					if until > start {
-						continue
-					}
-					lanes[lane] = start + stay
-					cues = append(cues, ass.Cue{Start: start, End: start + stay, Text: text, Color: 0xffffff, Y: 6 + lane*step, Width: utf8.RuneCountInString(text) * (style.FontSize + 4)})
+				cue := ass.Cue{Start: start, End: start + stay, Text: text, Color: 0xffffff, Width: utf8.RuneCountInString(text) * (style.FontSize + 4)}
+				if ready, placed := placeScroll(lanes, &cue, step); placed {
+					cues = append(cues, cue)
 					changed = true
-					continue batch
+				} else {
+					dropped++
+					info.laneDrops++
+					firstFree = min(firstFree, ready)
 				}
-				dropped++
 			default:
 				break batch
 			}
 		}
 		if !changed && (attached || len(cues) == 0) {
 			if dropped > 0 {
-				stall.recordBlocked(at, dropped, now, slices.Min(lanes), stay, log.record)
+				stall.recordBlocked(at, dropped, now, firstFree, stay, log.record)
 			}
 			continue
 		}
@@ -272,10 +286,17 @@ func overlay(hwnd uintptr, pid uint32, title string, room int, style ass.Style, 
 			return
 		}
 		size = max(size, len(data))
+		info.assAt = time.Now()
+		info.cueCount = len(cues)
+		if len(cues) > 0 {
+			last := cues[len(cues)-1]
+			info.firstStart, info.lastStart, info.lastEnd = cues[0].Start, last.Start, last.End
+		}
 		stall = laneStall{}
 		if !attached {
 			err := attachASS(hwnd, file)
 			attached = err == nil
+			info.assPosted = attached
 			if err != nil && !attachError {
 				log.record(fmt.Sprintf("attach ASS to PotPlayer: %v", err))
 			}
